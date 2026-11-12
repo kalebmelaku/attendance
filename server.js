@@ -1,10 +1,11 @@
 const Zkteco = require("zkteco-js");
 const axios = require("axios");
 const HRM_API = "https://fmsapi.drhibistpedriatician.com/api/attendance";
-const POLL_INTERVAL_MS = 3600000; // 1 hour
+const RECONCILE_INTERVAL_MS = 300000; // 5 minutes; fallback for missed live events
 const RECONNECT_INTERVAL_MS = 30000; // Retry connection every 30s after disconnect
 
 const sentSn = new Set();
+let attendanceSyncQueue = Promise.resolve();
 
 const getDateString = (date) => {
     const d = new Date(date);
@@ -86,21 +87,42 @@ async function fetchAndSendAttendance(zk) {
     }
 }
 
-async function startPolling(zk) {
+function queueAttendanceSync(zk) {
+    const sync = attendanceSyncQueue.then(() => fetchAndSendAttendance(zk));
+    attendanceSyncQueue = sync.catch(() => {});
+    return sync;
+}
+
+async function listenForAttendance(zk) {
+    await zk.getRealTimeLogs((log) => {
+        console.log(`${new Date().toISOString()} - Live punch detected for user ${log.userId}.`);
+        queueAttendanceSync(zk).catch(err => {
+            console.error(`${new Date().toISOString()} - Error syncing live punch:`, err.message);
+        });
+    });
+    console.log("Listening for live attendance events.");
+}
+
+async function startAttendanceSync(zk) {
     console.log("Fetching initial attendance data...");
     try {
-        await fetchAndSendAttendance(zk);
+        await queueAttendanceSync(zk);
+        await listenForAttendance(zk);
     } catch {
         zk = await connectDevice();
+        await listenForAttendance(zk);
+        await queueAttendanceSync(zk);
     }
 
     setInterval(async () => {
         try {
-            await fetchAndSendAttendance(zk);
+            await queueAttendanceSync(zk);
         } catch {
             zk = await reconnectLoop();
+            await listenForAttendance(zk);
+            await queueAttendanceSync(zk);
         }
-    }, POLL_INTERVAL_MS);
+    }, RECONCILE_INTERVAL_MS);
 }
 
 // Retry reconnection in a loop until successful (handles sleep/wake)
@@ -124,8 +146,8 @@ async function main() {
     let zk;
     try {
         zk = await connectDevice();
-        await startPolling(zk);
-        console.log(`Server running. Polling every 1 hour...`);
+        await startAttendanceSync(zk);
+        console.log(`Server running. Syncing on live punches, with a ${RECONCILE_INTERVAL_MS / 60000}-minute fallback check.`);
         console.log(`Auto-reconnect every 30s if connection drops.`);
 
         process.on("SIGINT", () => {
